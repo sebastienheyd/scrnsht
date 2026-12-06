@@ -77,7 +77,9 @@ download_release() {
     fi
     local tmp
     tmp=$(mktemp)
-    trap 'rm -f "$tmp"' EXIT
+    # Expanded now: the local variable no longer exists when the trap fires.
+    # shellcheck disable=SC2064
+    trap "rm -f '$tmp'" EXIT
     curl -fsSL "https://github.com/$REPO/releases/latest/download/$ASSET" -o "$tmp"
     install -Dm755 "$tmp" "$BIN"
 }
