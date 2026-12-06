@@ -1,0 +1,44 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    # Built on the oldest supported Ubuntu so the binary runs on newer ones.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the tag matches Cargo.toml
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          test "v$version" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME != v$version"; exit 1; }
+
+      - name: Install GTK 4 and libadwaita
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgtk-4-dev libadwaita-1-dev libglib2.0-dev-bin
+          pkg-config --modversion gtk4 libadwaita-1
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - run: cargo test
+      - run: cargo build --release --locked
+
+      - name: Package
+        run: |
+          cp target/release/scrnsht scrnsht-x86_64-linux
+          strip scrnsht-x86_64-linux
+          sha256sum scrnsht-x86_64-linux > scrnsht-x86_64-linux.sha256
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
+            scrnsht-x86_64-linux scrnsht-x86_64-linux.sha256

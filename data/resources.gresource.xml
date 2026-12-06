@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<gresources>
+  <!-- GtkApplication adds <resource-base-path>/icons to the icon theme. -->
+  <gresource prefix="/io/scrnsht/Scrnsht/icons/scalable/actions">
+    <file preprocess="xml-stripblanks" alias="scrnsht-pointer-symbolic.svg">icons/scrnsht-pointer-symbolic.svg</file>
+  </gresource>
+</gresources>

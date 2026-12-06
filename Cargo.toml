@@ -1,0 +1,21 @@
+[package]
+name = "scrnsht"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Screenshot and annotation tool for GNOME on Wayland"
+license = "MIT"
+repository = "https://github.com/sebastienheyd/scrnsht"
+readme = "README.md"
+keywords = ["screenshot", "annotation", "gnome", "wayland", "gtk4"]
+categories = ["multimedia::images"]
+
+[dependencies]
+adw = { version = "0.9.2", package = "libadwaita", features = ["v1_5"] }
+cairo-rs = { version = "0.22.11", features = ["png"] }
+futures-channel = "0.3.34"
+gtk = { version = "0.11.5", package = "gtk4", features = ["v4_14"] }
+pangocairo = "0.22.9"
+
+[build-dependencies]
+glib-build-tools = "0.22"
