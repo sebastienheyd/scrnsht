@@ -49,9 +49,11 @@ print(items)
 }
 
 check_runtime_libs() {
-    local missing=()
+    # Read once: piping into `grep -q` can fail with SIGPIPE under pipefail.
+    local libs missing=()
+    libs=$(ldconfig -p)
     for lib in libgtk-4.so.1 libadwaita-1.so.0; do
-        ldconfig -p | grep -q "$lib" || missing+=("$lib")
+        [[ $libs == *"$lib"* ]] || missing+=("$lib")
     done
     if [ ${#missing[@]} -gt 0 ]; then
         echo "Missing libraries: ${missing[*]}" >&2
