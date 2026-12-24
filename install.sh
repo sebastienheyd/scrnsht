@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Installs scrnsht for the current user and binds it to the Print key.
+# Installs scrnsht for the current user: it waits in the background and opens
+# its editor on the screenshots taken with GNOME's own tool.
 #
 #   From a source checkout:  ./install.sh            (builds with cargo)
 #   Without one:             curl -fsSL https://raw.githubusercontent.com/sebastienheyd/scrnsht/main/install.sh | bash
@@ -18,6 +19,8 @@ DESKTOP="$APPS/io.scrnsht.Scrnsht.desktop"
 MEDIA_KEYS=org.gnome.settings-daemon.plugins.media-keys
 KB_PATH=/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/scrnsht/
 KB_SCHEMA="$MEDIA_KEYS.custom-keybinding:$KB_PATH"
+SHELL_KEYS=org.gnome.shell.keybindings
+UNIT="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/scrnsht.service"
 
 # Directory of this script when it is run from a source checkout, empty when
 # it is piped from curl.
@@ -31,21 +34,52 @@ source_dir() {
     fi
 }
 
-# Adds (add) or removes (remove) our entry in the custom keybinding list,
-# leaving the other entries untouched.
-edit_keybinding_list() {
-    local current new
-    current=$(gsettings get "$MEDIA_KEYS" custom-keybindings)
-    new=$(python3 -c '
+# Earlier versions took the Print key with a custom shortcut and changed GNOME's
+# own ones: undo that, leaving the shortcuts chosen by the user untouched.
+remove_old_shortcut() {
+    [ "$(gsettings get "$KB_SCHEMA" name)" != "''" ] || return 0
+
+    # Release the key first: GNOME loses its own binding on a key if it is set
+    # while scrnsht still holds that key.
+    gsettings set "$KB_SCHEMA" binding ""
+    sleep 1
+    local list
+    list=$(python3 -c '
 import ast, sys
-action, path, raw = sys.argv[1:4]
-items = ast.literal_eval(raw.removeprefix("@as "))
-items = [i for i in items if i != path]
-if action == "add":
-    items.append(path)
-print(items)
-' "$1" "$KB_PATH" "$current")
-    gsettings set "$MEDIA_KEYS" custom-keybindings "$new"
+path, raw = sys.argv[1:3]
+print([i for i in ast.literal_eval(raw.removeprefix("@as ")) if i != path])
+' "$KB_PATH" "$(gsettings get "$MEDIA_KEYS" custom-keybindings)")
+    gsettings set "$MEDIA_KEYS" custom-keybindings "$list"
+    dconf reset -f "$KB_PATH"
+
+    case "$(gsettings get "$SHELL_KEYS" show-screenshot-ui)" in
+        "['<Shift>Print']" | "@as []") gsettings reset "$SHELL_KEYS" show-screenshot-ui ;;
+    esac
+    if [ "$(gsettings get "$SHELL_KEYS" screenshot)" = "@as []" ]; then
+        gsettings reset "$SHELL_KEYS" screenshot
+    fi
+}
+
+write_service() {
+    mkdir -p "$(dirname "$UNIT")"
+    cat >"$UNIT" <<EOF
+[Unit]
+Description=Open the scrnsht editor on new GNOME screenshots
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart="$BIN" --watch
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target
+EOF
+    systemctl --user daemon-reload
+    systemctl --user enable --quiet scrnsht.service
+    # Also replaces the version that is running.
+    systemctl --user restart scrnsht.service
 }
 
 check_runtime_libs() {
@@ -113,27 +147,21 @@ do_install() {
     fi
     write_desktop_entry
 
-    # Free the key from GNOME's own screenshot UI first.
-    gsettings set org.gnome.shell.keybindings show-screenshot-ui "[]"
-    gsettings set "$KB_SCHEMA" name "scrnsht"
-    gsettings set "$KB_SCHEMA" command "$BIN"
-    gsettings set "$KB_SCHEMA" binding "Print"
-    edit_keybinding_list add
+    remove_old_shortcut
+    write_service
 
-    echo "scrnsht installed in $BIN and bound to the Print key."
-    if pgrep -x scrnsht >/dev/null; then
-        echo "A running instance still holds the clipboard; the new version takes over once it exits."
-    fi
+    echo "scrnsht installed in $BIN. Press Print to take a screenshot: the editor opens on it."
 }
 
 do_uninstall() {
-    edit_keybinding_list remove
-    dconf reset -f "$KB_PATH"
-    gsettings reset org.gnome.shell.keybindings show-screenshot-ui
+    systemctl --user disable --now --quiet scrnsht.service 2>/dev/null || true
+    rm -f "$UNIT"
+    systemctl --user daemon-reload
+    remove_old_shortcut
     rm -f "$BIN" "$DESKTOP"
     update-desktop-database "$APPS" 2>/dev/null || true
 
-    echo "scrnsht uninstalled; the Print key is back to GNOME."
+    echo "scrnsht uninstalled."
 }
 
 main() {
