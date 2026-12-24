@@ -17,12 +17,18 @@ fn set_color(cr: &cairo::Context, c: Color, alpha: f64) {
     cr.set_source_rgba(r, g, b, alpha);
 }
 
-/// Contrasting background for a text: black for light colors, white otherwise.
-fn set_backdrop(cr: &cairo::Context, c: Color) {
+/// Contrasting background (RGBA) for a text: black for light colors, white
+/// otherwise.
+pub fn backdrop(c: Color) -> (f64, f64, f64, f64) {
     match c {
-        Color::White | Color::Yellow => cr.set_source_rgba(0.0, 0.0, 0.0, 0.8),
-        _ => cr.set_source_rgba(1.0, 1.0, 1.0, 0.85),
+        Color::White | Color::Yellow => (0.0, 0.0, 0.0, 0.8),
+        _ => (1.0, 1.0, 1.0, 0.85),
     }
+}
+
+/// Margin, and corner radius, of the background around a text.
+pub fn text_pad(width: Width) -> f64 {
+    width.font_px() * 0.2
 }
 
 fn rounded_rect(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
@@ -48,8 +54,9 @@ fn layout(cr: &cairo::Context, text: &str, width: Width) -> pango::Layout {
 fn draw_text_box(cr: &cairo::Context, at: Point, text: &str, color: Color, width: Width) {
     let layout = layout(cr, text, width);
     let (w, h) = layout.pixel_size();
-    let pad = width.font_px() * 0.2;
-    set_backdrop(cr, color);
+    let pad = text_pad(width);
+    let (r, g, b, a) = backdrop(color);
+    cr.set_source_rgba(r, g, b, a);
     rounded_rect(
         cr,
         at.x - pad,
@@ -214,11 +221,20 @@ fn draw_one(cr: &cairo::Context, a: &Annotation) {
     }
 }
 
-/// Draws all annotations in image coordinates, without the handles.
-pub fn draw_annotations(cr: &cairo::Context, doc: &Document) {
-    for a in &doc.annotations {
+/// Draws all annotations in image coordinates, without the handles. The text
+/// of annotation `editing` is left out: the entry field shows it instead.
+fn draw_annotations(cr: &cairo::Context, doc: &Document, editing: Option<usize>) {
+    for (i, a) in doc.annotations.iter().enumerate() {
         cr.save().ok();
-        draw_one(cr, a);
+        if editing == Some(i) {
+            let mut a = a.clone();
+            if let Shape::Text { text, .. } | Shape::Dimension { label: text, .. } = &mut a.shape {
+                text.clear();
+            }
+            draw_one(cr, &a);
+        } else {
+            draw_one(cr, a);
+        }
         cr.restore().ok();
     }
 }
@@ -245,7 +261,7 @@ pub fn draw_selection(cr: &cairo::Context, doc: &Document, view_scale: f64) {
     let frame = match &a.shape {
         Shape::Text { at, text } => {
             let (w, h) = text_size(cr, text, a.width);
-            let pad = a.width.font_px() * 0.2;
+            let pad = text_pad(a.width);
             Some((at.x - pad, at.y - pad, w + 2.0 * pad, h + 2.0 * pad))
         }
         Shape::Pen { points } if !points.is_empty() => {
@@ -293,8 +309,13 @@ pub fn draw_selection(cr: &cairo::Context, doc: &Document, view_scale: f64) {
 }
 
 /// Paints the image then the annotations, clipped to the image frame: what is
-/// displayed is exactly what will be exported.
-pub fn draw_scene(cr: &cairo::Context, image: &cairo::ImageSurface, doc: &Document) {
+/// displayed is exactly what will be exported, except the text being edited.
+pub fn draw_scene(
+    cr: &cairo::Context,
+    image: &cairo::ImageSurface,
+    doc: &Document,
+    editing: Option<usize>,
+) {
     cr.save().ok();
     cr.rectangle(
         0.0,
@@ -306,7 +327,7 @@ pub fn draw_scene(cr: &cairo::Context, image: &cairo::ImageSurface, doc: &Docume
     if cr.set_source_surface(image, 0.0, 0.0).is_ok() {
         ok(cr.paint());
     }
-    draw_annotations(cr, doc);
+    draw_annotations(cr, doc, editing);
     cr.restore().ok();
 }
 
@@ -316,7 +337,7 @@ pub fn export_png(source: &cairo::ImageSurface, doc: &Document) -> Result<Vec<u8
     let out = cairo::ImageSurface::create(cairo::Format::ARgb32, source.width(), source.height())?;
     {
         let cr = cairo::Context::new(&out)?;
-        draw_scene(&cr, source, doc);
+        draw_scene(&cr, source, doc, None);
     }
     let mut png = Vec::new();
     out.write_to_png(&mut png).map_err(|e| match e {
@@ -347,6 +368,32 @@ mod tests {
         s
     }
 
+    #[test]
+    fn edited_text_is_hidden_but_the_dimension_stays() {
+        let image = surface(200, 100, (0., 0., 0.));
+        let render = |shape: &Shape, editing| {
+            let mut out = surface(200, 100, (0., 0., 0.));
+            let cr = cairo::Context::new(&out).unwrap();
+            draw_scene(&cr, &image, &doc_with(shape.clone(), Color::Red), editing);
+            drop(cr);
+            out.data().unwrap().to_vec()
+        };
+        let text = |text: &str| Shape::Text {
+            at: p(20., 20.),
+            text: text.into(),
+        };
+        let dimension = |label: &str| Shape::Dimension {
+            a: p(10., 50.),
+            b: p(190., 50.),
+            label: label.into(),
+        };
+        for (full, empty) in [(text("abc"), text("")), (dimension("5"), dimension(""))] {
+            assert_ne!(render(&full, None), render(&empty, None));
+            assert_eq!(render(&full, Some(0)), render(&empty, None));
+            assert_eq!(render(&full, Some(1)), render(&full, None));
+        }
+    }
+
     fn doc_with(shape: Shape, color: Color) -> Document {
         let mut doc = Document::new();
         doc.push(Annotation {
@@ -359,7 +406,7 @@ mod tests {
 
     fn draw(s: &cairo::ImageSurface, doc: &Document) {
         let cr = cairo::Context::new(s).unwrap();
-        draw_annotations(&cr, doc);
+        draw_annotations(&cr, doc, None);
     }
 
     /// (R, G, B) of pixel (x, y) of an ARGB32 surface (bytes B, G, R, A).
@@ -475,7 +522,7 @@ mod tests {
         );
         {
             let cr = cairo::Context::new(&area).unwrap();
-            draw_scene(&cr, &image, &doc);
+            draw_scene(&cr, &image, &doc, None);
         }
         assert_eq!(rgb_at(&mut area, 150, 50), (0, 0, 0));
         let (r, _, _) = rgb_at(&mut area, 50, 50);

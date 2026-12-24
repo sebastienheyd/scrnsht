@@ -25,6 +25,13 @@ const FR: &[(&str, &str)] = &[
     ("Thin", "Fin"),
     ("Medium", "Moyen"),
     ("Thick", "Épais"),
+    // Context menu
+    ("Edit Text", "Éditer le texte"),
+    ("Move", "Déplacer"),
+    ("Modify", "Modifier"),
+    ("Delete", "Supprimer"),
+    ("Colour", "Couleur"),
+    ("Stroke width", "Épaisseur"),
     // Buttons and dialogs
     ("Undo (Ctrl+Z)", "Annuler (Ctrl+Z)"),
     ("Redo (Ctrl+Shift+Z)", "Refaire (Ctrl+Maj+Z)"),

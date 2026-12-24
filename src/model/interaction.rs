@@ -90,6 +90,8 @@ pub struct Interaction {
     /// zoom so that it stays constant on screen.
     pub hit_tol: f64,
     drag: Option<Drag>,
+    /// Where `press_move` started, to undo the move.
+    move_start: Option<Point>,
     /// Last point received during the drag.
     last: Option<Point>,
 }
@@ -106,6 +108,7 @@ impl Interaction {
             width: Width::default(),
             hit_tol: HIT_TOL,
             drag: None,
+            move_start: None,
             last: None,
         }
     }
@@ -143,8 +146,43 @@ impl Interaction {
         }
     }
 
-    pub fn press(&mut self, doc: &mut Document, p: Point, _shift: bool) -> Effect {
+    /// Handle of the selected annotation under `p`: only its handles are shown.
+    fn visible_handle(&self, doc: &Document, p: Point) -> Option<(usize, Handle)> {
+        let index = doc.selected?;
+        let handle = doc.annotations.get(index)?.hit(p, self.hit_tol)?;
+        (handle != Handle::Body).then_some((index, handle))
+    }
+
+    /// True if `press` at `p` would take hold of an existing annotation instead
+    /// of drawing.
+    pub fn can_grab(&self, doc: &Document, p: Point, shift: bool) -> bool {
+        self.visible_handle(doc, p).is_some()
+            || ((shift || self.tool == Tool::Select) && doc.topmost_hit(p, self.hit_tol).is_some())
+    }
+
+    /// True while an existing annotation is being moved or reshaped.
+    pub fn is_moving(&self) -> bool {
+        matches!(self.drag, Some(Drag::Move { .. }))
+    }
+
+    /// With `shift` on an existing annotation, switches to the Select tool
+    /// first, so that the same gesture moves or reshapes it.
+    pub fn press(&mut self, doc: &mut Document, p: Point, shift: bool) -> Effect {
         self.abandon_draw(doc);
+        // The visible handles work with every tool.
+        if let Some((index, handle)) = self.visible_handle(doc, p) {
+            self.last = Some(p);
+            self.drag = Some(Drag::Move {
+                index,
+                handle,
+                last: p,
+                checkpointed: false,
+            });
+            return Effect::Redraw;
+        }
+        if shift && doc.topmost_hit(p, self.hit_tol).is_some() {
+            self.tool = Tool::Select;
+        }
         self.last = Some(p);
         let Some(shape) = self.new_shape(p) else {
             return match doc.topmost_hit(p, self.hit_tol) {
@@ -189,6 +227,62 @@ impl Interaction {
         }
         self.drag = Some(Drag::Draw { index, start: p });
         Effect::Redraw
+    }
+
+    /// Starts moving the annotation under `p` as a whole, whatever its kind
+    /// and the active tool. Does nothing on an empty spot.
+    pub fn press_move(&mut self, doc: &mut Document, p: Point) -> Effect {
+        self.abandon_draw(doc);
+        self.drag = None;
+        self.last = None;
+        let Some((index, _)) = doc.topmost_hit(p, self.hit_tol) else {
+            return Effect::None;
+        };
+        doc.selected = Some(index);
+        self.last = Some(p);
+        self.move_start = Some(p);
+        self.drag = Some(Drag::Move {
+            index,
+            handle: Handle::Body,
+            last: p,
+            checkpointed: false,
+        });
+        Effect::Redraw
+    }
+
+    /// Puts the annotation being moved as a whole back where it was, leaving
+    /// no trace in the history.
+    pub fn abort_move(&mut self, doc: &mut Document) -> Effect {
+        let (
+            Some(Drag::Move {
+                index,
+                handle,
+                last,
+                checkpointed,
+            }),
+            Some(start),
+        ) = (self.drag.take(), self.move_start.take())
+        else {
+            return Effect::None;
+        };
+        self.last = None;
+        if checkpointed && handle == Handle::Body {
+            if let Some(a) = doc.annotations.get_mut(index) {
+                a.translate(start.x - last.x, start.y - last.y);
+            }
+            doc.discard_checkpoint();
+        }
+        Effect::Redraw
+    }
+
+    /// Selects the annotation under `p`, whatever the active tool. Refused
+    /// during a drag.
+    pub fn select_at(&self, doc: &mut Document, p: Point) -> Option<usize> {
+        if self.drag.is_some() {
+            return None;
+        }
+        doc.selected = doc.topmost_hit(p, self.hit_tol).map(|(i, _)| i);
+        doc.selected
     }
 
     pub fn drag(&mut self, doc: &mut Document, p: Point, shift: bool) -> Effect {
@@ -396,6 +490,207 @@ mod tests {
                 b: p(100., 0.)
             }
         );
+    }
+
+    #[test]
+    fn shift_press_on_an_element_switches_to_select_and_moves_it() {
+        let text = |x, y| Shape::Text {
+            at: p(x, y),
+            text: "abc".into(),
+        };
+        for tool in [Tool::Text, Tool::Arrow, Tool::Pen] {
+            let mut doc = doc_with(text(10., 10.));
+            let mut it = with_tool(tool);
+            let effect = gesture(&mut it, &mut doc, &[p(12., 12.), p(42., 32.)], true);
+            assert_eq!(effect, Effect::Redraw);
+            assert_eq!(it.tool, Tool::Select);
+            assert_eq!(doc.selected, Some(0));
+            assert_eq!(doc.annotations.len(), 1);
+            assert_eq!(doc.annotations[0].shape, text(40., 30.));
+        }
+    }
+
+    #[test]
+    fn shift_press_on_an_end_reshapes_the_element() {
+        let mut doc = doc_with(Shape::Line {
+            a: p(0., 0.),
+            b: p(100., 0.),
+        });
+        let mut it = with_tool(Tool::Rect);
+        it.press(&mut doc, p(100., 0.), true);
+        it.release(&mut doc, p(80., 50.), false);
+        assert_eq!(
+            doc.annotations[0].shape,
+            Shape::Line {
+                a: p(0., 0.),
+                b: p(80., 50.)
+            }
+        );
+    }
+
+    #[test]
+    fn shift_press_on_an_empty_spot_keeps_drawing() {
+        let mut doc = Document::new();
+        let mut it = with_tool(Tool::Rect);
+        gesture(&mut it, &mut doc, &[p(0., 0.), p(50., 20.)], true);
+        assert_eq!(it.tool, Tool::Rect);
+        assert_eq!(
+            doc.annotations[0].shape,
+            Shape::Rect {
+                a: p(0., 0.),
+                b: p(50., 50.)
+            }
+        );
+    }
+
+    #[test]
+    fn press_move_moves_any_element_with_any_tool() {
+        let (a, b) = (p(0., 0.), p(100., 0.));
+        let shapes = [
+            Shape::Line { a, b },
+            Shape::Arrow { a, b },
+            Shape::Dimension {
+                a,
+                b,
+                label: "5".into(),
+            },
+            Shape::Rect { a, b },
+            Shape::Ellipse { a, b },
+            Shape::Highlight { a, b },
+            Shape::Pen { points: vec![a, b] },
+            Shape::Text {
+                at: a,
+                text: "abc".into(),
+            },
+        ];
+        for shape in shapes {
+            for tool in [Tool::Text, Tool::Arrow, Tool::Select] {
+                let mut doc = doc_with(shape.clone());
+                let mut expected = doc.annotations[0].clone();
+                expected.translate(30., 20.);
+                let mut it = with_tool(tool);
+                it.press_move(&mut doc, a);
+                it.drag(&mut doc, p(10., 5.), false);
+                assert_eq!(it.release(&mut doc, p(30., 20.), false), Effect::Redraw);
+                assert_eq!(doc.annotations.len(), 1);
+                assert_eq!(doc.annotations[0].shape, expected.shape);
+                assert_eq!(it.tool, tool);
+                // A single undo restores the initial position.
+                assert!(it.undo(&mut doc));
+                assert_eq!(doc.annotations[0].shape, shape);
+            }
+        }
+    }
+
+    #[test]
+    fn press_move_on_an_empty_spot_creates_nothing() {
+        let mut doc = Document::new();
+        let mut it = with_tool(Tool::Text);
+        assert_eq!(it.press_move(&mut doc, p(5., 5.)), Effect::None);
+        assert_eq!(it.release(&mut doc, p(50., 50.), false), Effect::None);
+        assert!(doc.annotations.is_empty());
+        assert!(!doc.undo());
+    }
+
+    #[test]
+    fn aborted_move_restores_the_annotation_and_the_history() {
+        let shape = Shape::Rect {
+            a: p(0., 0.),
+            b: p(100., 50.),
+        };
+        let mut doc = doc_with(shape.clone());
+        let mut it = with_tool(Tool::Arrow);
+        it.press_move(&mut doc, p(0., 10.));
+        it.drag(&mut doc, p(30., 40.), false);
+        it.drag(&mut doc, p(60., 20.), false);
+        assert_eq!(it.abort_move(&mut doc), Effect::Redraw);
+        assert_eq!(doc.annotations[0].shape, shape);
+        assert!(!it.undo(&mut doc));
+        // Nothing left to abort, and the pointer no longer moves anything.
+        assert_eq!(it.abort_move(&mut doc), Effect::None);
+        assert_eq!(it.drag(&mut doc, p(90., 90.), false), Effect::None);
+    }
+
+    #[test]
+    fn select_at_works_with_any_tool_but_not_during_a_drag() {
+        let mut doc = doc_with(Shape::Line {
+            a: p(0., 0.),
+            b: p(100., 0.),
+        });
+        let mut it = with_tool(Tool::Pen);
+        assert_eq!(it.select_at(&mut doc, p(50., 0.)), Some(0));
+        assert_eq!(it.select_at(&mut doc, p(50., 80.)), None);
+        assert_eq!(doc.selected, None);
+        assert_eq!(it.tool, Tool::Pen);
+        it.press_move(&mut doc, p(50., 0.));
+        assert_eq!(it.select_at(&mut doc, p(50., 0.)), None);
+        assert_eq!(doc.selected, Some(0));
+    }
+
+    #[test]
+    fn visible_handles_can_be_dragged_with_any_tool() {
+        for tool in [Tool::Arrow, Tool::Text, Tool::Pen, Tool::Rect] {
+            let mut doc = doc_with(Shape::Arrow {
+                a: p(0., 0.),
+                b: p(100., 0.),
+            });
+            doc.selected = Some(0);
+            let mut it = with_tool(tool);
+            let effect = gesture(&mut it, &mut doc, &[p(100., 0.), p(80., 60.)], false);
+            assert_eq!(effect, Effect::Redraw);
+            assert_eq!(doc.annotations.len(), 1);
+            assert_eq!(
+                doc.annotations[0].shape,
+                Shape::Arrow {
+                    a: p(0., 0.),
+                    b: p(80., 60.)
+                }
+            );
+            // The handles stay available, and the tool does not change.
+            assert_eq!(doc.selected, Some(0));
+            assert_eq!(it.tool, tool);
+        }
+    }
+
+    #[test]
+    fn drawing_still_starts_on_the_body_or_on_hidden_handles() {
+        for (selected, start) in [(Some(0), p(50., 0.)), (None, p(100., 0.))] {
+            let mut doc = doc_with(Shape::Arrow {
+                a: p(0., 0.),
+                b: p(100., 0.),
+            });
+            doc.selected = selected;
+            let mut it = with_tool(Tool::Arrow);
+            gesture(&mut it, &mut doc, &[start, p(60., 90.)], false);
+            assert_eq!(doc.annotations.len(), 2);
+        }
+    }
+
+    #[test]
+    fn can_grab_agrees_with_press() {
+        for tool in [Tool::Select, Tool::Arrow, Tool::Text] {
+            for selected in [None, Some(0)] {
+                for shift in [false, true] {
+                    // An end, the body, an empty spot.
+                    for at in [p(100., 0.), p(50., 0.), p(50., 80.)] {
+                        let mut doc = doc_with(Shape::Arrow {
+                            a: p(0., 0.),
+                            b: p(100., 0.),
+                        });
+                        doc.selected = selected;
+                        let mut it = with_tool(tool);
+                        let can_grab = it.can_grab(&doc, at, shift);
+                        assert!(!it.is_moving());
+                        it.press(&mut doc, at, shift);
+                        assert_eq!(
+                            it.is_moving(),
+                            can_grab,
+                            "{tool:?} {selected:?} {shift} {at:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

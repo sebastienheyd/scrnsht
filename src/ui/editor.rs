@@ -12,7 +12,7 @@ use crate::model::document::Document;
 use crate::model::interaction::{Effect, HIT_TOL, Interaction, Tool};
 use crate::model::{Color, Point, Shape, Width};
 use crate::output::{fixed_dir, save_png, stamp, with_png_extension, write_png};
-use crate::render::{draw_scene, draw_selection, export_png};
+use crate::render::{backdrop, draw_scene, draw_selection, export_png, text_pad};
 use crate::ui::view::{View, initial_window_size};
 
 const TOOLS: [(Tool, &str, &str); 9] = [
@@ -52,8 +52,15 @@ struct State {
     image: cairo::ImageSurface,
     /// Layout computed at the last draw, used by gestures.
     view: View,
-    /// True while text is being typed: shortcuts are suspended.
-    editing: bool,
+    /// Annotation whose text is being typed: shortcuts are suspended.
+    editing: Option<usize>,
+    /// True while an annotation follows the pointer, after Move in the
+    /// context menu: the next click drops it.
+    carrying: bool,
+    /// Pointer position on the drawing area, and whether `Shift` is held.
+    pointer: Option<(f64, f64)>,
+    shift: bool,
+    cursor: &'static str,
 }
 
 impl State {
@@ -62,12 +69,24 @@ impl State {
     }
 }
 
+/// Entry field of the text being typed.
+struct TextEntry {
+    widget: gtk::Text,
+    css: gtk::CssProvider,
+    index: usize,
+    initial: String,
+    created: bool,
+}
+
 /// Editor widgets that the handlers need.
 #[derive(Clone)]
 struct Editor {
     state: Rc<RefCell<State>>,
     window: adw::ApplicationWindow,
     area: gtk::DrawingArea,
+    /// Holds the entry field above the drawing area.
+    overlay: gtk::Overlay,
+    entry: Rc<RefCell<Option<TextEntry>>>,
     tool_buttons: Rc<Vec<(Tool, gtk::ToggleButton)>>,
     /// True once closing has been decided (output done or confirmed).
     may_close: Rc<Cell<bool>>,
@@ -81,7 +100,11 @@ pub fn open_editor(app: &adw::Application, image: cairo::ImageSurface) {
         it: Interaction::new(Tool::Arrow),
         image,
         view: View::fit(1.0, 1.0, 1.0, 1.0, 1.0),
-        editing: false,
+        editing: None,
+        carrying: false,
+        pointer: None,
+        shift: false,
+        cursor: "",
     }));
 
     let window = adw::ApplicationWindow::new(app);
@@ -122,6 +145,8 @@ pub fn open_editor(app: &adw::Application, image: cairo::ImageSurface) {
         state: state.clone(),
         window: window.clone(),
         area: area.clone(),
+        overlay: gtk::Overlay::builder().child(&area).build(),
+        entry: Rc::default(),
         tool_buttons: Rc::new(tool_buttons),
         may_close: Rc::new(Cell::new(false)),
     };
@@ -188,7 +213,7 @@ pub fn open_editor(app: &adw::Application, image: cairo::ImageSurface) {
 
     let content = adw::ToolbarView::new();
     content.add_top_bar(&header);
-    content.set_content(Some(&area));
+    content.set_content(Some(&editor.overlay));
     content.add_bottom_bar(&bottom);
     window.set_content(Some(&content));
 
@@ -446,22 +471,43 @@ impl Editor {
             cr.scale(view.scale, view.scale);
             // Same rendering as the export, clipped to the image; only the
             // handles may overflow.
-            draw_scene(cr, &st.image, &st.doc);
-            draw_selection(cr, &st.doc, view.scale);
+            draw_scene(cr, &st.image, &st.doc, st.editing);
+            if st.editing.is_none() {
+                draw_selection(cr, &st.doc, view.scale);
+            }
         });
     }
 
     fn connect_gestures(&self) {
         let drag = gtk::GestureDrag::new();
+        // Any button; the gesture then follows the one that started it.
+        drag.set_button(0);
         let ed = self.clone();
         drag.connect_drag_begin(move |g, x, y| {
-            // While typing (popover opened by a double-click, for example), a
-            // press must not start anything.
-            if ed.state.borrow().editing {
+            // While typing, a press elsewhere only confirms the text.
+            if ed.state.borrow().editing.is_some() {
+                ed.finish_edit(true);
                 return;
             }
             let shift = shift_held(g);
-            let effect = ed.with_point(x, y, |st, p| st.it.press(&mut st.doc, p, shift));
+            if ed.state.borrow().carrying {
+                if g.current_button() == gdk::BUTTON_PRIMARY {
+                    let effect = ed.with_point(x, y, |st, p| {
+                        st.carrying = false;
+                        st.it.release(&mut st.doc, p, false)
+                    });
+                    ed.apply(effect);
+                }
+                return;
+            }
+            let effect = match g.current_button() {
+                gdk::BUTTON_PRIMARY => {
+                    ed.with_point(x, y, |st, p| st.it.press(&mut st.doc, p, shift))
+                }
+                gdk::BUTTON_MIDDLE => ed.with_point(x, y, |st, p| st.it.press_move(&mut st.doc, p)),
+                _ => return,
+            };
+            ed.sync_tool_button();
             ed.apply(effect);
         });
         let ed = self.clone();
@@ -469,12 +515,18 @@ impl Editor {
             let Some((x, y)) = g.start_point() else {
                 return;
             };
+            if ed.state.borrow().carrying {
+                return;
+            }
             let shift = shift_held(g);
             let effect = ed.with_point(x + dx, y + dy, |st, p| st.it.drag(&mut st.doc, p, shift));
             ed.apply(effect);
         });
         let ed = self.clone();
         drag.connect_drag_end(move |g, dx, dy| {
+            if ed.state.borrow().carrying {
+                return;
+            }
             let Some((x, y)) = g.start_point() else {
                 // Gesture cancelled: the start point is no longer known.
                 let effect = ed.state.borrow_mut().cancel_gesture();
@@ -488,6 +540,9 @@ impl Editor {
         });
         let ed = self.clone();
         drag.connect_cancel(move |_, _| {
+            if ed.state.borrow().carrying {
+                return;
+            }
             let effect = ed.state.borrow_mut().cancel_gesture();
             ed.apply(effect);
         });
@@ -502,34 +557,186 @@ impl Editor {
             }
         });
         self.area.add_controller(click);
+
+        let menu = gtk::GestureClick::builder()
+            .button(gdk::BUTTON_SECONDARY)
+            .build();
+        let ed = self.clone();
+        menu.connect_pressed(move |_, _, x, y| ed.context_menu(x, y));
+        self.area.add_controller(menu);
+
+        let motion = gtk::EventControllerMotion::new();
+        let ed = self.clone();
+        motion.connect_motion(move |m, x, y| {
+            let carrying = {
+                let mut st = ed.state.borrow_mut();
+                st.pointer = Some((x, y));
+                st.shift = shift_held(m);
+                st.carrying
+            };
+            if carrying {
+                let effect = ed.with_point(x, y, |st, p| st.it.drag(&mut st.doc, p, false));
+                ed.apply(effect);
+            } else {
+                ed.update_cursor();
+            }
+        });
+        let ed = self.clone();
+        motion.connect_leave(move |_| ed.state.borrow_mut().pointer = None);
+        self.area.add_controller(motion);
+    }
+
+    /// Menu of the annotation under the pointer, if any.
+    fn context_menu(&self, x: f64, y: f64) {
+        {
+            let st = self.state.borrow();
+            if st.editing.is_some() || st.carrying {
+                return;
+            }
+        }
+        let hit = self.with_point(x, y, |st, p| {
+            let index = st.it.select_at(&mut st.doc, p)?;
+            let a = &st.doc.annotations[index];
+            let has_text = matches!(a.shape, Shape::Text { .. } | Shape::Dimension { .. });
+            Some((index, has_text, a.color, a.width))
+        });
+        self.area.queue_draw();
+        let Some((index, has_text, color, width)) = hit else {
+            return;
+        };
+
+        let actions = gio::SimpleActionGroup::new();
+        let add = |name: &str, run: Box<dyn Fn(&Editor)>| {
+            let action = gio::SimpleAction::new(name, None);
+            let ed = self.clone();
+            action.connect_activate(move |_, _| run(&ed));
+            actions.add_action(&action);
+        };
+        // Done once the menu is gone: when closing, it takes the focus back,
+        // which would end the typing.
+        let edit = Rc::new(Cell::new(false));
+        {
+            let edit = edit.clone();
+            add("edit", Box::new(move |_| edit.set(true)));
+        }
+        add("move", Box::new(move |ed| ed.carry(x, y)));
+        add("delete", Box::new(Editor::delete_selected));
+        // The state marks the current value in the menu.
+        let add_choice = |name: &str, current: Option<usize>, run: fn(&Editor, usize)| {
+            let action = gio::SimpleAction::new_stateful(
+                name,
+                Some(glib::VariantTy::INT32),
+                &current.map_or(-1, |i| i as i32).to_variant(),
+            );
+            let ed = self.clone();
+            action.connect_activate(move |_, target| {
+                if let Some(i) = target.and_then(|t| t.get::<i32>()) {
+                    run(&ed, i as usize);
+                }
+            });
+            actions.add_action(&action);
+        };
+        add_choice(
+            "color",
+            COLORS.iter().position(|(c, _)| *c == color),
+            |ed, i| ed.restyle_selected(Some(COLORS[i].0), None),
+        );
+        add_choice(
+            "width",
+            WIDTHS.iter().position(|(w, _)| *w == width),
+            |ed, i| ed.restyle_selected(None, Some(WIDTHS[i].0)),
+        );
+        self.overlay
+            .insert_action_group("annotation", Some(&actions));
+
+        let popover = gtk::PopoverMenu::from_model_full(
+            &annotation_menu(has_text),
+            gtk::PopoverMenuFlags::NESTED,
+        );
+        // Not on the drawing area, which would cut the bottom of the menu.
+        popover.set_parent(&self.overlay);
+        popover.set_has_arrow(false);
+        popover.set_halign(gtk::Align::Start);
+        popover.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+        let ed = self.clone();
+        popover.connect_closed(move |popover| {
+            let (ed, edit, popover) = (ed.clone(), edit.clone(), popover.clone());
+            glib::idle_add_local_once(move || {
+                popover.unparent();
+                ed.release_focus();
+                if edit.get() {
+                    ed.edit_text(index, false);
+                }
+            });
+        });
+        popover.popup();
+    }
+
+    /// Makes the annotation at `(x, y)` follow the pointer until a click.
+    fn carry(&self, x: f64, y: f64) {
+        let effect = self.with_point(x, y, |st, p| {
+            let effect = st.it.press_move(&mut st.doc, p);
+            st.carrying = effect != Effect::None;
+            effect
+        });
+        self.apply(effect);
+    }
+
+    fn delete_selected(&self) {
+        let deleted = {
+            let st = &mut *self.state.borrow_mut();
+            st.it.delete_selected(&mut st.doc)
+        };
+        if deleted {
+            self.area.queue_draw();
+        }
+    }
+
+    fn restyle_selected(&self, color: Option<Color>, width: Option<Width>) {
+        if self.state.borrow_mut().doc.restyle_selected(color, width) {
+            self.area.queue_draw();
+        }
     }
 
     fn connect_keys(&self) {
         let keys = gtk::EventControllerKey::new();
         let ed = self.clone();
-        keys.connect_key_pressed(move |_, key, _, mods| ed.on_key(key, mods));
+        keys.connect_key_pressed(move |_, key, _, mods| {
+            ed.track_shift(key, true);
+            ed.on_key(key, mods)
+        });
+        let ed = self.clone();
+        keys.connect_key_released(move |_, key, _, _| ed.track_shift(key, false));
         self.window.add_controller(keys);
+    }
+
+    /// Shift changes what a press would do, even if the pointer is still.
+    fn track_shift(&self, key: gdk::Key, held: bool) {
+        if matches!(key, gdk::Key::Shift_L | gdk::Key::Shift_R) {
+            self.state.borrow_mut().shift = held;
+            self.update_cursor();
+        }
     }
 
     fn on_key(&self, key: gdk::Key, mods: gdk::ModifierType) -> glib::Propagation {
         // Neither while typing nor behind a dialog.
-        if self.state.borrow().editing || self.window.visible_dialog().is_some() {
+        if self.state.borrow().editing.is_some() || self.window.visible_dialog().is_some() {
             return glib::Propagation::Proceed;
         }
         let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
         let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
         let alt = mods.contains(gdk::ModifierType::ALT_MASK);
         match key {
-            gdk::Key::Escape => self.window.close(),
-            gdk::Key::Delete | gdk::Key::KP_Delete => {
-                let deleted = {
+            gdk::Key::Escape if self.state.borrow().carrying => {
+                let effect = {
                     let st = &mut *self.state.borrow_mut();
-                    st.it.delete_selected(&mut st.doc)
+                    st.carrying = false;
+                    st.it.abort_move(&mut st.doc)
                 };
-                if deleted {
-                    self.area.queue_draw();
-                }
+                self.apply(effect);
             }
+            gdk::Key::Escape => self.window.close(),
+            gdk::Key::Delete | gdk::Key::KP_Delete => self.delete_selected(),
             k if ctrl && !alt && k.to_lower() == gdk::Key::z => {
                 if shift {
                     self.redo();
@@ -619,17 +826,43 @@ impl Editor {
             st.it.width = w;
         }
         // Only the changed property applies to the selection.
-        if st.doc.restyle_selected(color, width) {
+        // Not while it is being moved, which may still be aborted.
+        if !st.carrying && st.doc.restyle_selected(color, width) {
             drop(st);
             self.area.queue_draw();
         }
     }
 
+    /// Shows the current tool in the toolbar, after a gesture changed it.
+    fn sync_tool_button(&self) {
+        let tool = self.state.borrow().it.tool;
+        if let Some((_, b)) = self.tool_buttons.iter().find(|(t, _)| *t == tool) {
+            // Its handler also updates the cursor.
+            b.set_active(true);
+        }
+    }
+
+    /// Open hand where a press would take hold of an annotation, closed hand
+    /// while it moves, cursor of the tool elsewhere.
     fn update_cursor(&self) {
-        let name = match self.state.borrow().it.tool {
-            Tool::Select => "default",
-            Tool::Text => "text",
-            _ => "crosshair",
+        let pointer = self.state.borrow().pointer;
+        let can_grab = pointer.is_some_and(|(x, y)| {
+            self.with_point(x, y, |st, p| st.it.can_grab(&st.doc, p, st.shift))
+        });
+        let name = {
+            let mut st = self.state.borrow_mut();
+            let name = match st.it.tool {
+                _ if st.carrying || st.it.is_moving() => "grabbing",
+                _ if can_grab => "grab",
+                Tool::Select => "default",
+                Tool::Text => "text",
+                _ => "crosshair",
+            };
+            if st.cursor == name {
+                return;
+            }
+            st.cursor = name;
+            name
         };
         self.area.set_cursor_from_name(Some(name));
     }
@@ -644,6 +877,7 @@ impl Editor {
     }
 
     fn apply(&self, effect: Effect) {
+        self.update_cursor();
         match effect {
             Effect::None => {}
             Effect::Redraw => self.area.queue_draw(),
@@ -654,89 +888,192 @@ impl Editor {
         }
     }
 
-    /// Opens text entry for annotation `index` in a popover placed on the
-    /// annotation.
+    /// Opens text entry for annotation `index`, in place and with the look of
+    /// the final text. `Enter` or a click elsewhere confirms, `Escape` restores
+    /// the initial text.
     fn edit_text(&self, index: usize, created: bool) {
-        // Only one popover at a time.
-        if self.state.borrow().editing {
+        // Only one text at a time.
+        if self.state.borrow().editing.is_some() {
             return;
         }
-        let (initial, anchor) = {
+        let (initial, mut at, centered, color, width, view) = {
             let st = self.state.borrow();
             let Some(a) = st.doc.annotations.get(index) else {
                 return;
             };
-            let (text, p) = match &a.shape {
-                Shape::Text { at, text } => (text.clone(), *at),
+            let (text, p, centered) = match &a.shape {
+                Shape::Text { at, text } => (text.clone(), *at, false),
                 Shape::Dimension { a, b, label } => (
                     label.clone(),
                     Point {
                         x: (a.x + b.x) / 2.0,
                         y: (a.y + b.y) / 2.0,
                     },
+                    true,
                 ),
                 _ => return,
             };
-            let v = st.view;
-            (text, (p.x * v.scale + v.ox, p.y * v.scale + v.oy))
+            (text, p, centered, a.color, a.width, st.view)
         };
-        self.state.borrow_mut().editing = true;
+        self.state.borrow_mut().editing = Some(index);
         self.set_outputs_enabled(false);
+        self.area.queue_draw();
 
-        let entry = gtk::Entry::builder()
+        let font_px = width.font_px() * view.scale;
+        let pad = text_pad(width) * view.scale;
+        let css = gtk::CssProvider::new();
+        css.load_from_string(&text_entry_css(color, font_px, pad));
+        gtk::style_context_add_provider_for_display(
+            &self.area.display(),
+            &css,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+
+        let entry = gtk::Text::builder()
             .text(initial.as_str())
-            .width_chars(18)
+            .propagate_text_width(true)
+            .halign(gtk::Align::Start)
+            .valign(gtk::Align::Start)
+            .css_classes(["scrnsht-text"])
             .build();
-        let popover = gtk::Popover::builder().child(&entry).build();
-        popover.set_parent(&self.area);
-        popover.set_pointing_to(Some(&gdk::Rectangle::new(
-            anchor.0 as i32,
-            anchor.1 as i32,
-            1,
-            1,
-        )));
-
-        // Escape restores the initial text; Enter or a click elsewhere commits.
-        let cancelled = Rc::new(Cell::new(false));
-        let escape = gtk::EventControllerKey::new();
-        escape.set_propagation_phase(gtk::PropagationPhase::Capture);
-        {
-            let (cancelled, popover) = (cancelled.clone(), popover.clone());
-            escape.connect_key_pressed(move |_, key, _, _| {
-                if key == gdk::Key::Escape {
-                    cancelled.set(true);
-                    popover.popdown();
-                    return glib::Propagation::Stop;
-                }
-                glib::Propagation::Proceed
-            });
-        }
-        entry.add_controller(escape);
-        {
-            let popover = popover.clone();
-            entry.connect_activate(move |_| popover.popdown());
-        }
-        let ed = self.clone();
-        let entry_c = entry.clone();
-        popover.connect_closed(move |popover| {
-            let text = if cancelled.get() {
-                initial.clone()
-            } else {
-                entry_c.text().to_string()
-            };
+        // A new text is centered on the height of the click.
+        if created && !centered {
+            let (_, h) = entry.create_pango_layout(Some("X")).pixel_size();
+            at.y -= f64::from(h) / view.scale / 2.0;
+            if let Shape::Text { at: a, .. } =
+                &mut self.state.borrow_mut().doc.annotations[index].shape
             {
-                let mut st = ed.state.borrow_mut();
-                st.doc.finish_text(index, text, created);
-                st.editing = false;
+                *a = at;
             }
-            ed.set_outputs_enabled(true);
-            ed.area.queue_draw();
-            let popover = popover.clone();
-            glib::idle_add_local_once(move || popover.unparent());
+        }
+        // By its corner for a text, by its center for a dimension label.
+        let (x, y) = (at.x * view.scale + view.ox, at.y * view.scale + view.oy);
+        let place = move |entry: &gtk::Text| {
+            let (mut x, mut y) = (x - pad, y - pad);
+            if centered {
+                let (w, h) = entry.create_pango_layout(Some(&entry.text())).pixel_size();
+                x -= f64::from(w) / 2.0;
+                y -= f64::from(h) / 2.0;
+            }
+            entry.set_margin_start(x.round().max(0.0) as i32);
+            entry.set_margin_top(y.round().max(0.0) as i32);
+        };
+        entry.connect_changed(place);
+
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let ed = self.clone();
+        keys.connect_key_pressed(move |_, key, _, _| {
+            if key == gdk::Key::Escape {
+                ed.finish_edit(false);
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
         });
-        popover.popup();
+        entry.add_controller(keys);
+        let ed = self.clone();
+        entry.connect_activate(move |_| ed.finish_edit(true));
+        let focus = gtk::EventControllerFocus::new();
+        let ed = self.clone();
+        focus.connect_leave(move |_| ed.finish_edit(true));
+        entry.add_controller(focus);
+
+        self.overlay.add_overlay(&entry);
+        place(&entry);
         entry.grab_focus();
+        self.entry.replace(Some(TextEntry {
+            widget: entry,
+            css,
+            index,
+            initial,
+            created,
+        }));
     }
+
+    /// Takes the focus away without giving it to a button, which the next key
+    /// would press.
+    fn release_focus(&self) {
+        gtk::prelude::GtkWindowExt::set_focus(&self.window, gtk::Widget::NONE);
+    }
+
+    /// Closes the entry field, keeping the typed text if `confirm`.
+    fn finish_edit(&self, confirm: bool) {
+        // Taken first: removing the field makes it lose the focus, which
+        // leads back here.
+        let Some(entry) = self.entry.take() else {
+            return;
+        };
+        let text = if confirm {
+            entry.widget.text().to_string()
+        } else {
+            entry.initial
+        };
+        {
+            let mut st = self.state.borrow_mut();
+            st.doc.finish_text(entry.index, text, entry.created);
+            st.editing = None;
+        }
+        self.release_focus();
+        self.overlay.remove_overlay(&entry.widget);
+        gtk::style_context_remove_provider_for_display(&self.area.display(), &entry.css);
+        self.set_outputs_enabled(true);
+        self.area.queue_draw();
+    }
+}
+
+fn annotation_menu(has_text: bool) -> gio::Menu {
+    let choices = |action: &str, names: &[&'static str]| {
+        let menu = gio::Menu::new();
+        for (i, name) in names.iter().enumerate() {
+            menu.append(Some(tr(name)), Some(&format!("annotation.{action}({i})")));
+        }
+        menu
+    };
+    let modify = gio::Menu::new();
+    modify.append_section(
+        Some(tr("Colour")),
+        &choices("color", &COLORS.map(|(_, name)| name)),
+    );
+    modify.append_section(
+        Some(tr("Stroke width")),
+        &choices("width", &WIDTHS.map(|(_, name)| name)),
+    );
+
+    let main = gio::Menu::new();
+    if has_text {
+        main.append(Some(tr("Edit Text")), Some("annotation.edit"));
+    }
+    main.append(Some(tr("Move")), Some("annotation.move"));
+    main.append_submenu(Some(tr("Modify")), &modify);
+    let delete = gio::Menu::new();
+    delete.append(Some(tr("Delete")), Some("annotation.delete"));
+    let menu = gio::Menu::new();
+    menu.append_section(None, &main);
+    menu.append_section(None, &delete);
+    menu
+}
+
+/// Gives the entry field the look that `render` gives to the final text.
+fn text_entry_css(color: Color, font_px: f64, pad: f64) -> String {
+    let rgba = |(r, g, b): (f64, f64, f64), a: f64| {
+        format!(
+            "rgba({:.0}, {:.0}, {:.0}, {a})",
+            r * 255.0,
+            g * 255.0,
+            b * 255.0
+        )
+    };
+    let fg = rgba(color.rgb(), 1.0);
+    let (r, g, b, a) = backdrop(color);
+    let bg = rgba((r, g, b), a);
+    format!(
+        "text.scrnsht-text {{
+            font-family: Sans; font-size: {font_px:.2}px; font-weight: normal;
+            color: {fg}; caret-color: {fg};
+            background: {bg}; border-radius: {pad:.2}px;
+            padding: {pad:.2}px; min-width: {pad:.2}px; min-height: 0;
+        }}"
+    )
 }
 
 fn shift_held(g: &impl IsA<gtk::EventController>) -> bool {
