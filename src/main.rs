@@ -18,7 +18,15 @@ const APP_ID: &str = "io.scrnsht.Scrnsht";
 
 fn main() -> glib::ExitCode {
     ui::register_resources();
-    let watching = std::env::args().skip(1).any(|a| a == "--watch");
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let watching = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        [] => false,
+        ["--watch"] => true,
+        _ => {
+            eprintln!("usage: scrnsht [--watch]");
+            return glib::ExitCode::from(2);
+        }
+    };
     let app = adw::Application::builder()
         .application_id(APP_ID)
         // A service starts without an activation.
@@ -33,11 +41,11 @@ fn main() -> glib::ExitCode {
         let watch = RefCell::new(None);
         app.connect_startup(move |app| {
             let editor_app = app.clone();
-            match watch::watch(move |path| {
+            match watch::Watcher::start(move |path| {
                 open_screenshot(&editor_app, &path);
             }) {
-                Ok(monitor) => {
-                    watch.replace(Some((monitor, app.hold())));
+                Ok(watcher) => {
+                    watch.replace(Some((watcher, app.hold())));
                 }
                 Err(e) => {
                     glib::g_critical!("scrnsht", "cannot watch the screenshots: {e}");
