@@ -82,6 +82,20 @@ EOF
     systemctl --user restart scrnsht.service
 }
 
+user_systemd() {
+    systemctl --user show-environment >/dev/null 2>&1
+}
+
+# The service cannot start while an instance launched another way is running.
+# systemd tries again every few seconds.
+warn_if_not_running() {
+    sleep 1
+    if ! systemctl --user is-active --quiet scrnsht.service; then
+        echo "The service is not running yet: another scrnsht instance is probably open." >&2
+        echo "It starts by itself once that instance exits. Details: systemctl --user status scrnsht.service" >&2
+    fi
+}
+
 check_runtime_libs() {
     # Read once: piping into `grep -q` can fail with SIGPIPE under pipefail.
     local libs missing=()
@@ -138,6 +152,10 @@ EOF
 
 do_install() {
     check_runtime_libs
+    if ! user_systemd; then
+        echo "scrnsht needs a systemd user session: run this script from your GNOME session." >&2
+        exit 1
+    fi
     local dir
     dir=$(source_dir)
     if [ -n "$dir" ]; then
@@ -151,12 +169,13 @@ do_install() {
     write_service
 
     echo "scrnsht installed in $BIN. Press Print to take a screenshot: the editor opens on it."
+    warn_if_not_running
 }
 
 do_uninstall() {
     systemctl --user disable --now --quiet scrnsht.service 2>/dev/null || true
     rm -f "$UNIT"
-    systemctl --user daemon-reload
+    systemctl --user daemon-reload 2>/dev/null || true
     remove_old_shortcut
     rm -f "$BIN" "$DESKTOP"
     update-desktop-database "$APPS" 2>/dev/null || true
