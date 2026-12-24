@@ -87,7 +87,13 @@ struct Editor {
     /// Holds the entry field above the drawing area.
     overlay: gtk::Overlay,
     entry: Rc<RefCell<Option<TextEntry>>>,
-    tool_buttons: Rc<Vec<(Tool, gtk::ToggleButton)>>,
+    tool_buttons: Rc<RefCell<Vec<(Tool, gtk::ToggleButton)>>>,
+    /// Controllers and handlers to remove once the window is closed.
+    controllers: Rc<RefCell<Vec<(gtk::Widget, gtk::EventController)>>>,
+    window_handlers: Rc<RefCell<Vec<glib::SignalHandlerId>>>,
+    resize_handler: Rc<RefCell<Option<glib::SignalHandlerId>>>,
+    /// Time of the double-click that opened the entry field.
+    opened_at: Rc<Cell<Option<u32>>>,
     /// True once closing has been decided (output done or confirmed).
     may_close: Rc<Cell<bool>>,
 }
@@ -147,11 +153,15 @@ pub fn open_editor(app: &adw::Application, image: cairo::ImageSurface) {
         area: area.clone(),
         overlay: gtk::Overlay::builder().child(&area).build(),
         entry: Rc::default(),
-        tool_buttons: Rc::new(tool_buttons),
+        tool_buttons: Rc::new(RefCell::new(tool_buttons)),
+        controllers: Rc::default(),
+        window_handlers: Rc::default(),
+        resize_handler: Rc::default(),
+        opened_at: Rc::default(),
         may_close: Rc::new(Cell::new(false)),
     };
 
-    for (tool, b) in editor.tool_buttons.iter() {
+    for (tool, b) in editor.tool_buttons.borrow().iter() {
         let (tool, ed) = (*tool, editor.clone());
         b.connect_toggled(move |b| {
             if b.is_active() {
@@ -224,7 +234,7 @@ pub fn open_editor(app: &adw::Application, image: cairo::ImageSurface) {
     editor.connect_close();
 
     // Initial tool: the arrow, the most common annotation.
-    if let Some((_, b)) = editor.tool_buttons.iter().find(|(t, _)| *t == Tool::Arrow) {
+    if let Some(b) = editor.tool_button(|t| t == Tool::Arrow) {
         b.set_active(true);
     }
     window.present();
@@ -484,6 +494,10 @@ impl Editor {
         drag.set_button(0);
         let ed = self.clone();
         drag.connect_drag_begin(move |g, x, y| {
+            // This press is the double-click that just opened the entry field.
+            if ed.opened_at.take() == Some(g.current_event_time()) {
+                return;
+            }
             // While typing, a press elsewhere only confirms the text.
             if ed.state.borrow().editing.is_some() {
                 ed.finish_edit(true);
@@ -546,24 +560,27 @@ impl Editor {
             let effect = ed.state.borrow_mut().cancel_gesture();
             ed.apply(effect);
         });
-        self.area.add_controller(drag);
+        self.add_controller(&self.area, drag);
 
         let click = gtk::GestureClick::new();
         let ed = self.clone();
-        click.connect_pressed(move |_, n_press, x, y| {
+        click.connect_pressed(move |g, n_press, x, y| {
             if n_press == 2 {
                 let effect = ed.with_point(x, y, |st, p| st.it.double_click(&mut st.doc, p));
+                if matches!(effect, Effect::EditText { .. }) {
+                    ed.opened_at.set(Some(g.current_event_time()));
+                }
                 ed.apply(effect);
             }
         });
-        self.area.add_controller(click);
+        self.add_controller(&self.area, click);
 
         let menu = gtk::GestureClick::builder()
             .button(gdk::BUTTON_SECONDARY)
             .build();
         let ed = self.clone();
         menu.connect_pressed(move |_, _, x, y| ed.context_menu(x, y));
-        self.area.add_controller(menu);
+        self.add_controller(&self.area, menu);
 
         let motion = gtk::EventControllerMotion::new();
         let ed = self.clone();
@@ -583,7 +600,14 @@ impl Editor {
         });
         let ed = self.clone();
         motion.connect_leave(move |_| ed.state.borrow_mut().pointer = None);
-        self.area.add_controller(motion);
+        self.add_controller(&self.area, motion);
+
+        // The entry field was placed for the previous size.
+        let ed = self.clone();
+        let handler = self
+            .area
+            .connect_resize(move |_, _, _| ed.finish_edit_later());
+        self.resize_handler.replace(Some(handler));
     }
 
     /// Menu of the annotation under the pointer, if any.
@@ -688,7 +712,7 @@ impl Editor {
             st.it.delete_selected(&mut st.doc)
         };
         if deleted {
-            self.area.queue_draw();
+            self.apply(Effect::Redraw);
         }
     }
 
@@ -707,7 +731,48 @@ impl Editor {
         });
         let ed = self.clone();
         keys.connect_key_released(move |_, key, _, _| ed.track_shift(key, false));
-        self.window.add_controller(keys);
+        self.add_controller(&self.window, keys);
+    }
+
+    fn add_controller(
+        &self,
+        widget: &impl IsA<gtk::Widget>,
+        controller: impl IsA<gtk::EventController>,
+    ) {
+        let controller = controller.upcast();
+        self.controllers
+            .borrow_mut()
+            .push((widget.clone().upcast(), controller.clone()));
+        widget.add_controller(controller);
+    }
+
+    /// The handlers own the editor, which owns their widgets: without this, the
+    /// screenshot would stay in memory for as long as the application runs.
+    fn release(&self) {
+        if let Ok(empty) = cairo::ImageSurface::create(cairo::Format::Rgb24, 1, 1) {
+            self.state.borrow_mut().image = empty;
+        }
+        self.release_focus();
+        for (widget, controller) in self.controllers.take() {
+            widget.remove_controller(&controller);
+        }
+        self.tool_buttons.take();
+        self.overlay
+            .insert_action_group("annotation", None::<&gio::SimpleActionGroup>);
+        for name in ["copy", "save", "save-as"] {
+            self.window.remove_action(name);
+        }
+        if let Some(entry) = self.entry.take() {
+            gtk::style_context_remove_provider_for_display(&self.area.display(), &entry.css);
+        }
+        self.area.unset_draw_func();
+        if let Some(handler) = self.resize_handler.take() {
+            self.area.disconnect(handler);
+        }
+        self.window.set_content(None::<&gtk::Widget>);
+        for handler in self.window_handlers.take() {
+            self.window.disconnect(handler);
+        }
     }
 
     /// Shift changes what a press would do, even if the pointer is still.
@@ -748,7 +813,7 @@ impl Editor {
                 let Some(c) = k.to_unicode().map(|c| c.to_ascii_lowercase()) else {
                     return glib::Propagation::Proceed;
                 };
-                let Some((_, b)) = self.tool_buttons.iter().find(|(t, _)| t.shortcut() == c) else {
+                let Some(b) = self.tool_button(|t| t.shortcut() == c) else {
                     return glib::Propagation::Proceed;
                 };
                 b.set_active(true);
@@ -762,13 +827,20 @@ impl Editor {
     /// annotations, except after an output.
     fn connect_close(&self) {
         let ed = self.clone();
-        self.window.connect_close_request(move |_| {
+        // Not "destroy", which waits for the references that this drops.
+        let closed = self.window.connect_unrealize(move |_| {
+            let ed = ed.clone();
+            glib::idle_add_local_once(move || ed.release());
+        });
+        let ed = self.clone();
+        let close = self.window.connect_close_request(move |_| {
             if ed.may_close.get() || ed.state.borrow().doc.is_empty() {
                 return glib::Propagation::Proceed;
             }
             ed.confirm_close();
             glib::Propagation::Stop
         });
+        self.window_handlers.borrow_mut().extend([closed, close]);
     }
 
     /// Closes without confirmation.
@@ -802,7 +874,7 @@ impl Editor {
             st.it.undo(&mut st.doc)
         };
         if undone {
-            self.area.queue_draw();
+            self.apply(Effect::Redraw);
         }
     }
 
@@ -812,7 +884,7 @@ impl Editor {
             st.it.redo(&mut st.doc)
         };
         if redone {
-            self.area.queue_draw();
+            self.apply(Effect::Redraw);
         }
     }
 
@@ -833,10 +905,16 @@ impl Editor {
         }
     }
 
+    fn tool_button(&self, wanted: impl Fn(Tool) -> bool) -> Option<gtk::ToggleButton> {
+        let buttons = self.tool_buttons.borrow();
+        let (_, b) = buttons.iter().find(|(t, _)| wanted(*t))?;
+        Some(b.clone())
+    }
+
     /// Shows the current tool in the toolbar, after a gesture changed it.
     fn sync_tool_button(&self) {
         let tool = self.state.borrow().it.tool;
-        if let Some((_, b)) = self.tool_buttons.iter().find(|(t, _)| *t == tool) {
+        if let Some(b) = self.tool_button(|t| t == tool) {
             // Its handler also updates the cursor.
             b.set_active(true);
         }
@@ -975,7 +1053,7 @@ impl Editor {
         entry.connect_activate(move |_| ed.finish_edit(true));
         let focus = gtk::EventControllerFocus::new();
         let ed = self.clone();
-        focus.connect_leave(move |_| ed.finish_edit(true));
+        focus.connect_leave(move |_| ed.finish_edit_later());
         entry.add_controller(focus);
 
         self.overlay.add_overlay(&entry);
@@ -994,6 +1072,21 @@ impl Editor {
     /// would press.
     fn release_focus(&self) {
         gtk::prelude::GtkWindowExt::set_focus(&self.window, gtk::Widget::NONE);
+    }
+
+    /// Confirms the text once GTK is done with the current event: removing the
+    /// field while its focus or its size changes would make GTK loop forever.
+    fn finish_edit_later(&self) {
+        let current = |ed: &Editor| ed.entry.borrow().as_ref().map(|e| e.widget.clone());
+        let Some(widget) = current(self) else {
+            return;
+        };
+        let ed = self.clone();
+        glib::idle_add_local_once(move || {
+            if current(&ed) == Some(widget) {
+                ed.finish_edit(true);
+            }
+        });
     }
 
     /// Closes the entry field, keeping the typed text if `confirm`.
