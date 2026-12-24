@@ -29,7 +29,7 @@ pub enum CaptureOutcome {
 pub enum CaptureError {
     /// The portal is unreachable or refused the call.
     Portal(String),
-    /// The portal replied with an error (code 2 or other).
+    /// The portal replied with an unknown code.
     Failed,
     /// Successful reply but without a usable `uri`.
     NoUri,
@@ -107,6 +107,14 @@ pub async fn capture_interactive() -> Result<CaptureOutcome, CaptureError> {
     let (code, results) = rx
         .await
         .map_err(|_| CaptureError::Portal("portal reply lost".into()))?;
+    interpret_response(code, &results)
+}
+
+/// Translates the portal's `Response` signal into a capture outcome.
+fn interpret_response(
+    code: u32,
+    results: &HashMap<String, glib::Variant>,
+) -> Result<CaptureOutcome, CaptureError> {
     match code {
         0 => {
             let uri = results
@@ -118,6 +126,13 @@ pub async fn capture_interactive() -> Result<CaptureOutcome, CaptureError> {
                 .ok_or(CaptureError::NoUri)
         }
         1 => Ok(CaptureOutcome::Cancelled),
+        // GNOME also replies 2 ("other") when the user closes its UI without
+        // taking a screenshot. Nothing in the reply tells that apart from a
+        // real failure, so leave a trace in the log rather than notify.
+        2 => {
+            glib::g_message!("scrnsht", "the portal ended without a screenshot (code 2)");
+            Ok(CaptureOutcome::Cancelled)
+        }
         _ => Err(CaptureError::Failed),
     }
 }
@@ -184,6 +199,24 @@ fn forget_recent(uri: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closing_gnome_ui_without_capture_is_a_cancellation() {
+        let none = HashMap::new();
+        for code in [1, 2] {
+            assert_eq!(
+                interpret_response(code, &none),
+                Ok(CaptureOutcome::Cancelled)
+            );
+        }
+    }
+
+    #[test]
+    fn unexpected_portal_replies_are_errors() {
+        let none = HashMap::new();
+        assert_eq!(interpret_response(0, &none), Err(CaptureError::NoUri));
+        assert_eq!(interpret_response(3, &none), Err(CaptureError::Failed));
+    }
 
     #[test]
     fn uri_to_path_decodes_real_portal_uri() {
